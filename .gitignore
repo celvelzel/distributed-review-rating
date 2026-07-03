@@ -40,3 +40,6 @@ venv/
 
 # Secrets
 config/kaggle_tokens.json
+
+# Runtime session files
+.omo/

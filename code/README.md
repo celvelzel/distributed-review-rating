@@ -12,51 +12,29 @@ Distributed review rating prediction system using PySpark, gradient boosting, an
 | Stacking V3 ridge+lgb | 9 base models | — |
 | Final Blend | VE 60% + Stacking V3 rlg 40% | 0.59770 |
 
-### Model Architecture
-
-```
-DeBERTa-v3-base (86M params)
-├── LoRA adaptation (r=16, alpha=32)
-│   ├── query_proj
-│   └── value_proj
-├── Mean pooling
-└── Classifier (1024 → 4 logits for CORAL loss)
-```
-
 ### Training Configuration
 
-```python
-# DeBERTa-v3-base (1M)
-MODEL_NAME = "microsoft/deberta-v3-base"
-LORA_R, LORA_ALPHA = 16, 32
-LORA_TARGET = ["query_proj", "value_proj"]
-N_FOLDS, N_EPOCHS = 5, 5
-BATCH_SIZE, GRAD_ACCUM = 32, 8
-LR = 1e-5
-```
-
-### Variance Expansion (VE)
-
-```python
-def variance_expansion(pred, target_std=1.422, target_mean=3.941):
-    """Expand compressed DeBERTa predictions to match target distribution"""
-    ve = (pred - pred.mean()) / pred.std() * target_std + target_mean
-    return np.clip(ve, 1.0, 5.0)
-```
+The table describes the historical run. The checked-in [1M training script](models/deberta_lora_1m.py) sets **3 folds and 3 epochs**, with batches of 16 and 16 gradient accumulation steps. Its LoRA adapters target the query and value projections. A four-logit classifier models the ordered rating thresholds.
 
 ### Final Blending
 
+After steps 6 and 8, the following example illustrates the reported weights with your own arrays. Verify that both prediction arrays follow the same test ID order. Use the named Ridge + LightGBM output because the automatically selected winner can vary.
+
 ```python
-# Load predictions
-deberta_pred = np.load("artifacts/models/deberta_lora_fold1_test.npy")
-stacking_rlg = np.load("artifacts/models/stacking_v3_test.npy")
+from pathlib import Path
+import numpy as np
 
-# Apply VE to DeBERTa predictions
-ve_pred = variance_expansion(deberta_pred)
-
-# Blend: VE 60% + Stacking V3 ridge+lgb 40%
-final_pred = 0.60 * ve_pred + 0.40 * stacking_rlg
+models = Path("artifacts/models")
+labels = np.load("artifacts/features/y_train.npy")
+text = np.load(models / "deberta_lora_fold1_test.npy")
+stack = np.load(models / "stacking_v3_ridge+lgb_test.npy")
+assert text.shape == stack.shape and text.std() > 0
+scale = labels.std() / text.std()
+ve = np.clip((text - text.mean()) * scale + labels.mean(), 1, 5)
+final_pred = np.clip(0.60 * ve + 0.40 * stack, 1, 5)
 ```
+
+This produces an in-memory array. The keyword rules from the [presentation](../ppt/slides.pdf) are a separate experiment.
 
 ## Project Structure
 
@@ -76,7 +54,7 @@ code/
 │   ├── assemble_kfold.py   # Assemble leak-free K-fold features
 │   └── ...
 ├── models/                 # Model training & prediction (15 scripts)
-│   ├── deberta_lora_1m.py      # DeBERTa-v3-base LoRA training (1M, 5f x 5e)
+│   ├── deberta_lora_1m.py      # DeBERTa-v3-base LoRA training (1M, 3f x 3e)
 │   ├── predict_lora_fold1.py   # DeBERTa fold-1 prediction (OOF + test)
 │   ├── deberta_base_full.py    # DeBERTa-v3-base full training
 │   ├── deberta_large_full.py   # DeBERTa-v3-large LoRA training
@@ -103,7 +81,7 @@ code/
 
 | Script | Description | Type |
 |--------|-------------|------|
-| `deberta_lora_1m.py` | DeBERTa-v3-base LoRA training (1M subsample, 5-fold x 5-epoch) | Transformer training |
+| `deberta_lora_1m.py` | DeBERTa-v3-base LoRA training (1M subsample, 3 folds x 3 epochs) | Transformer training |
 | `deberta_base_full.py` | DeBERTa-v3-base full-data training (HPC path) | Transformer training |
 | `deberta_large_full.py` | DeBERTa-v3-large LoRA training (3M data) (HPC path) | Transformer training |
 | `predict_lora_fold1.py` | DeBERTa fold-1 prediction (test + OOF) | Transformer prediction |
@@ -121,17 +99,23 @@ code/
 
 ## Pipeline Execution Order
 
-Run each command from the project root directory. Commands must be executed in order — each step depends on artifacts produced by the previous step.
+Run from the repository root. Steps 1-3 prepare the data. Later steps describe separate experiments and require saved inputs beyond the files produced here. Check each stage before starting a long run. Use only trusted checkpoints and token caches.
 
 ### Step 1: Install Dependencies
 
 ```bash
-pip install -r code/requirements.txt
+python -m pip install -r code/requirements.txt
+```
+
+Spark requires a compatible JDK. The [requirements file](requirements.txt) covers the core environment. For sentiment and LoRA, also install the packages below. Model weights and the VADER lexicon must be available locally or downloadable.
+
+```bash
+python -m pip install nltk textblob peft sentencepiece
 ```
 
 ### Step 2: Data Setup
 
-Place `train.csv`, `test.csv`, `prodInfo.csv`, and `sample_submission.csv` in `data/`.
+See the [data files and join keys](#data-setup).
 
 ### Step 3: ETL Pipeline
 
@@ -152,8 +136,11 @@ python code/features/sentiment.py
 
 # Product metadata features
 python code/features/product_metadata.py
+```
 
-# Assemble K-fold features and generate y_train.npy
+Before [K-fold assembly](features/assemble_kfold.py), check `artifacts/features/`. The three scripts above do not supply all required inputs. You also need fold-specific user, product and category statistics, price and time features, text lengths, target encodings, BERT features, user/item embeddings and product embeddings with their ID map. See the [feature scripts](features/) and the file reads in the assembler.
+
+```bash
 python code/features/assemble_kfold.py
 ```
 
@@ -161,17 +148,21 @@ Outputs: `artifacts/features/user_stats.parquet`, `product_stats.parquet`, `cate
 
 ### Step 5: DeBERTa Training
 
+The 1M experiment reads `artifacts/models/train_tokens_1m.npz`, `artifacts/models/test_tokens.npz` and the matching `artifacts/features/y_train_1m.npy`. The full label vector from step 4 cannot substitute for the subsample. The final comparison also loads `stacking_v2_test.npy`. Check GPU capacity and the [path notes](#hpc-path-notes) first.
+
 ```bash
-# DeBERTa-v3-base LoRA (1M subsample, 5-fold x 5-epoch) — best model
+# DeBERTa-v3-base LoRA (1M subsample, 3 folds x 3 epochs)
 python code/models/deberta_lora_1m.py
 
 # Optional: DeBERTa-v3-large LoRA (3M data, 3-fold x 3-epoch)
 python code/models/deberta_large_full.py
 ```
 
-Outputs: model checkpoints in `artifacts/models/checkpoints_v3base_1m/`
+The 1M run writes checkpoints in `artifacts/models/checkpoints_v3base_1m/` and saves the fold average as `artifacts/models/deberta_v3base_1m_test.npy`.
 
 ### Step 6: DeBERTa Prediction
+
+This is a separate fold-1 experiment. [The predictor](models/predict_lora_fold1.py) expects `checkpoints_lora/fold1_epoch1.pt`, `test_tokens.npz` and `train_tokens.npz` under `artifacts/models/`, plus the full `artifacts/features/y_train.npy`. Step 5 does not create this checkpoint.
 
 ```bash
 python code/models/predict_lora_fold1.py
@@ -180,6 +171,8 @@ python code/models/predict_lora_fold1.py
 Outputs: `artifacts/models/deberta_lora_fold1_test.npy`, `artifacts/models/deberta_lora_fold1_oof.npy`
 
 ### Step 7: Base Model Training
+
+Prepare TF-IDF features, BERT embeddings and expanded graph features before running the corresponding models. The diverse ensemble can reuse cached LightGBM predictions or train them from precomputed character TF-IDF matrices. Check the [nine configured inputs](models/stacking_v3.py) including `lgb_tfidf_oof.npy` and `lgb_tfidf_test.npy` before stacking.
 
 ```bash
 # XGBoost on TF-IDF features
@@ -202,6 +195,8 @@ Outputs (per model): `artifacts/models/{model_name}_oof.npy`, `artifacts/models/
 
 ### Step 8: Stacking Ensemble
 
+Keep out-of-fold (OOF) predictions aligned with the training labels and test predictions aligned with the IDs in `artifacts/etl/test.parquet`. Check which models loaded and which combination won on OOF error. The selected model can differ from the Ridge + LightGBM blend in the report.
+
 ```bash
 python code/models/stacking_v3.py
 ```
@@ -210,42 +205,24 @@ Outputs: `artifacts/models/stacking_v3_oof.npy`, `artifacts/models/stacking_v3_t
 
 ### Step 9: Final Submission
 
+Check for the test Parquet file, `y_train.npy`, `deberta_lora_fold1_test.npy` and `stacking_v3_test.npy`. Verify row order before blending because the script combines arrays by position.
+
 ```bash
 python code/models/submit_stacking_v3.py
 ```
 
-Outputs: `output/submission-deb1m-ve60-sv3-40.csv` (best, Kaggle RMSE 0.59770) and additional diagnostic submissions at various blend ratios.
+This writes local CSV files under `output/`, including `submission-stacking-v3-standalone.csv` and
+`submission-deb1m-ve90-sv3-10.csv`. The script tries DeBERTa weights of 95%, 90%, 85%, 80% and 75%
+with Stacking V3. It neither generates the [historical 60/40 blend](../docs/progress/2026-06-20-ve-stacking-ratio-optimization.md)
+nor uploads predictions to Kaggle.
 
 ## HPC Path Notes
 
-The following scripts contain hardcoded HPC paths that must be adjusted when running on a different machine:
-
-| Script | Hardcoded Path | Variable |
-|--------|---------------|----------|
-| `deberta_base_full.py` | `/hpc/puhome/25116696g/COMP5434_BDC/distributed-review-rating` | `ROOT` (line 15) |
-| `deberta_large_full.py` | `/hpc/puhome/25116696g/COMP5434_BDC/distributed-review-rating` | `ROOT` (line 15) |
-
-All other scripts use relative paths derived from `__file__` (e.g., `Path(__file__).resolve().parents[2]`) and do not require modification.
-
-To run `deberta_base_full.py` or `deberta_large_full.py` locally, update the `ROOT` variable at the top of each file to point to your local project root:
-
-```python
-# Before (HPC):
-ROOT = "/hpc/puhome/25116696g/COMP5434_BDC/distributed-review-rating"
-
-# After (local):
-ROOT = "/path/to/your/distributed-review-rating"
-```
-
-Additionally, some feature scripts (e.g., `assemble_kfold.py`, `sentiment.py`) use relative paths like `"artifacts/features"` that assume the working directory is the project root. Always run commands from the project root directory.
+Check the `ROOT` settings in [base training](models/deberta_base_full.py) and [large training](models/deberta_large_full.py) before running them outside the original environment. Feature scripts with relative paths expect the repository root as the working directory.
 
 ## Dependencies
 
-Install all dependencies:
-
-```bash
-pip install -r requirements.txt
-```
+See [step 1](#step-1-install-dependencies) for installation.
 
 Key packages:
 
@@ -266,31 +243,20 @@ Key packages:
 
 ## Data Setup
 
-1. Download the dataset from the [Kaggle competition page](https://www.kaggle.com/t/9e897d08dba249bb8a1312666e8ef8fd).
-2. Place files in `data/` directory:
+Obtain the competition files through your course access. Keep them in `data/` and out of version control.
 
-```
-data/
-├── train.csv               # ~3M training reviews with ratings
-├── test.csv                # 10K test reviews (no ratings)
-├── prodInfo.csv            # 213K product metadata
-└── sample_submission.csv   # Submission format template
-```
-
-Important: Do NOT commit data files to git. They are excluded via `.gitignore`.
+| File | Fields and purpose |
+| --- | --- |
+| `train.csv` | Review `id`, `title`, `comment`, `user_id`, `parent_prod_id`, `helpful_vote`, `timestamp` and target `rating` (1-5) |
+| `test.csv` | Same review fields without the target |
+| `prodInfo.csv` | Join on `parent_prod_id` for product title, price, features, store, rating count and categories |
+| `sample_submission.csv` | Expected `id,rating` output format |
 
 ## Known Issues
 
 ### Gradient Checkpointing vs LoRA
 
-`gradient_checkpointing_enable()` is incompatible with LoRA when input tensors are integers (no `requires_grad`). This causes LoRA B weights to remain zero.
-
-Solution: Do NOT use gradient checkpointing with LoRA.
-
-### Batch Size Limitations
-
-- DeBERTa-v3-large without gradient checkpointing: max batch_size=8 (12GB GPU)
-- DeBERTa-v3-base: batch_size=32 works fine
+In one large-model run, the LoRA weights stayed at zero. The team disabled gradient checkpointing and reduced the batch size. See the [training investigation](../docs/changelog/2026-06-27-training-status.md) for the affected configuration.
 
 ## Experiments
 
@@ -317,10 +283,7 @@ Solution: Do NOT use gradient checkpointing with LoRA.
 
 ## Team
 
-- Course: COMP 5434 Big Data Computing, PolyU
-- Team: Team 9
-- Members: MA Jiyuan (25116696G), Yee Lok CHIU (25012923G), ZHANG Boxin (25054717G), YANG Ziting (25050315G)
-- Kaggle Competition: [COMP5434 Project](https://www.kaggle.com/t/9e897d08dba249bb8a1312666e8ef8fd)
+[PolyU COMP5434 Team 9](../README.md#team-and-use)
 
 ## License
 
